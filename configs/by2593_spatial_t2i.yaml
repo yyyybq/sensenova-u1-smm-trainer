@@ -1,0 +1,54 @@
+# configs/by2593_spatial_t2i.yaml
+# 7× H200 DDP training on Bagel-Zebra-CoT-SpaConp text-to-image-2M data.
+#
+# Launch:
+#   bash train_ddp.sh
+# or manually:
+#   torchrun --nproc_per_node=7 --master_port=29500 \
+#     -m train_u1.scripts.train_ddp --config configs/by2593_spatial_t2i.yaml
+#
+# Data: 12 parquet shards (~100 GB) from SpaConp replay_processed/text_to_image_2m/
+# Auto-detected as BAGEL schema (image + captions), normalised to U1 format.
+# Effective batch = 7 GPUs × grad_accum=1 = 7 samples/step.
+
+run_name: by2593_spatial_t2i_h200x7
+
+data:
+  # SpaConp T2I parquets (BAGEL schema: image + captions). Auto-detected.
+  data_dir: /scratch/by2593/Bagel-Zebra-CoT-SpaConp/datasets/replay_processed/text_to_image_2m
+  cap_max_pixels: 2097152   # 1024×2048 — generous for H200
+  snap_bucket: true
+  use_think_labels: false
+  # n_samples: null         # use all ~600k rows across 12 shards
+
+style:
+  trigger: "high quality"
+  prompt_template: official
+
+lora:
+  preset: attn_mlp_no_head
+  dropout: 0.0
+
+unfreeze:
+  - '^fm_modules\.timestep_embedder\.'
+  - '^fm_modules\.noise_scale_embedder\.'
+  - '^fm_modules\.vision_model_mot_gen\.'
+  - '^fm_modules\.fm_head\.'
+
+train:
+  steps: 6000
+  lr: 3.0e-5             # 7× scale-up: sqrt(7) × 5e-5 ≈ 3e-5 (linear scaling rule)
+  seed: 42
+  shuffle: true
+  grad_accum: 1
+  checkpoint_every: 600
+  loss_type: x0
+  t_dist: uniform
+  cond_dropout_text: 0.0
+  cond_dropout_both: 0.0
+  huber_delta: 1.0
+
+runtime:
+  gc_skip_last: 4         # skip last 4 layers from gradient checkpoint (speed vs VRAM)
+  device: cuda            # overridden per-rank to cuda:{local_rank} by train_ddp.py
+  cpu_device: cpu

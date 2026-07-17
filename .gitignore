@@ -41,6 +41,10 @@ dataset/
 # Kept on disk for the maintainer; never published.
 artifacts/
 
+# ---- Training run logs -----------------------------------------------------
+logs/
+*.log
+
 # ---- Upstream source mirror (cloned separately, see docs/SETUP.md) --------
 # We pin the upstream commit via train_u1.constants.CODE_COMMIT and inject the
 # 9 modeling .py files into the HF snapshot through

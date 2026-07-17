@@ -1,0 +1,57 @@
+# configs/by2593_smm_sem_reverse.yaml
+# 7× H200 DDP training on SMM semantic-reverse multi-view data.
+#
+# Data: ThinkTrace-style JSONL — each row contains a question + multi-step
+# reasoning trace with interleaved reasoning images.  Each reasoning image is
+# expanded into an individual T2I sample whose prompt is the accumulated
+# question + reasoning text up to that step (image placeholders stripped).
+# The JSONL has 2092 rows; with ~8 reasoning images per row that gives
+# ~16 000 individual T2I pairs.
+#
+# Effective batch = 7 GPUs × grad_accum=1 = 7 samples/step.
+#
+# Launch:
+#   bash scripts/by2593_u1_train_smm_sem_reverse.sh
+
+run_name: by2593_smm_sem_reverse_h200x7
+
+data:
+  # Ignored when jsonl_path is set; kept for reference / fallback.
+  data_dir: /scratch/by2593/project/SMM/train_reverse
+  # ThinkTrace JSONL — used instead of data_dir when set.
+  jsonl_path: /scratch/by2593/project/SMM/train_reverse/semantic_training_all_views_reverse.jsonl
+  cap_max_pixels: 262144    # 512×512 — matches original Bagel training config
+  snap_bucket: false        # SMM images are 512×512; official buckets are 2K+
+  use_think_labels: false   # no think labels in this dataset
+
+style:
+  trigger: ""               # no style trigger; prompt is the reasoning context
+  prompt_template: official
+
+lora:
+  preset: attn_mlp_no_head
+  dropout: 0.0
+
+unfreeze:
+  - '^fm_modules\.timestep_embedder\.'
+  - '^fm_modules\.noise_scale_embedder\.'
+  - '^fm_modules\.vision_model_mot_gen\.'
+  - '^fm_modules\.fm_head\.'
+
+train:
+  steps: 5000
+  lr: 3.0e-5             # 7× scale-up: sqrt(7) × 5e-5 ≈ 3e-5 (linear scaling rule)
+  seed: 42
+  shuffle: true
+  grad_accum: 1
+  checkpoint_every: 500
+  loss_type: x0
+  t_dist: uniform
+  cond_dropout_text: 0.0
+  cond_dropout_both: 0.0
+  huber_delta: 1.0
+
+runtime:
+  gc_skip_last: 4
+  device: cuda
+  cpu_device: cpu

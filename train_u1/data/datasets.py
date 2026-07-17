@@ -281,18 +281,54 @@ class ArrowT2IDataset(Dataset):
     def _ensure_table(self):
         if self._table is not None:
             return
+        import pyarrow as pa
         import pyarrow.parquet as pq
         if self.path.is_dir():
-            # Directory of shards — read combined.
-            self._table = pq.read_table(str(self.path))
+            parquet_files = sorted(self.path.glob("*.parquet"))
+            if not parquet_files:
+                raise RuntimeError(f"{self.path}: no *.parquet files found")
+            self._table = pq.read_table([str(p) for p in parquet_files])
         else:
             self._table = pq.read_table(str(self.path))
         cols = self._table.column_names
-        # Schema sanity
+
+        # Auto-detect BAGEL schema: {image, captions} → normalise to U1 schema.
+        # BAGEL parquets (e.g. from Bagel-Zebra-CoT-SpaConp replay data) do not
+        # have `sample_id` or `caption`; they use `captions` (singular string or
+        # JSON-encoded) and row index as implicit id.
+        if "sample_id" not in cols and "image" in cols and "captions" in cols:
+            n = self._table.num_rows
+            ids = pa.array([f"bagel-{i:08d}" for i in range(n)], type=pa.string())
+            raw_captions = self._table.column("captions")
+            # Normalise: BAGEL sometimes stores a JSON string {"caption": "..."}
+            def _extract(v) -> str:
+                if v is None:
+                    return ""
+                s = str(v).strip()
+                if s.startswith("{") and s.endswith("}"):
+                    import json as _json
+                    try:
+                        obj = _json.loads(s)
+                        for key in ("caption", "prompt", "text"):
+                            val = obj.get(key)
+                            if isinstance(val, str) and val.strip():
+                                return val.strip()
+                    except Exception:
+                        pass
+                return s
+            captions = pa.array([_extract(v.as_py()) for v in raw_captions], type=pa.string())
+            nulls = pa.array([None] * n, type=pa.string())
+            self._table = self._table.append_column("sample_id", ids)
+            self._table = self._table.append_column("caption", captions)
+            self._table = self._table.append_column("think", nulls)
+            cols = self._table.column_names
+
+        # Schema sanity (U1 format expected after normalisation above)
         if "sample_id" not in cols or "caption" not in cols:
             raise RuntimeError(
                 f"{self.path}: required columns missing. "
-                f"Schema must include `sample_id` and `caption`. Got: {cols}"
+                f"Schema must include `sample_id` and `caption` (or BAGEL-style "
+                f"`image`+`captions`). Got: {cols}"
             )
         if "image" not in cols and "image_path" not in cols:
             raise RuntimeError(
@@ -342,4 +378,112 @@ class ArrowT2IDataset(Dataset):
         return T2ISample(
             sample_id=str(sample_id), prompt=str(caption), image=chw,
             seed=hash(sample_id) & 0xFFFF, think=think,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# SMMInterleavedDataset                                                        #
+# --------------------------------------------------------------------------- #
+
+
+class SMMInterleavedDataset(Dataset):
+    """Flatten a ThinkTrace-style JSONL into individual T2I pairs.
+
+    Each JSONL row has:
+    - ``Question``: text with ``<image_start>[problem_image_1]<image_end>``
+    - ``Text Reasoning Trace``: text interleaved with image refs
+      ``<image_start>[reasoning_image_N]<image_end>``
+    - ``problem_image_1``, ``reasoning_image_1``, … : absolute file paths
+
+    Each JSONL row is expanded into M T2I samples, one per reasoning image.
+    For reasoning_image_N the prompt is:
+      clean(Question) + " " + clean(reasoning_text_before_image_N)
+
+    Image placeholders are stripped before feeding to the collator.
+    """
+
+    _IMAGE_REF_RE = __import__("re").compile(
+        r"<image_start>\[([^\]]+)\]<image_end>"
+    )
+    _THOUGHT_RE = __import__("re").compile(r"THOUGHT\s*\d+:\s*")
+
+    def __init__(
+        self,
+        jsonl_path: str | os.PathLike,
+        *,
+        cap_max_pixels: int | None = None,
+        snap_bucket: bool = False,
+    ):
+        self.jsonl_path = Path(jsonl_path)
+        self.cap_max_pixels = cap_max_pixels
+        self.snap_bucket = snap_bucket
+
+        # Flatten all rows into (sample_id, prompt, image_path) triples at
+        # construction time (paths only — images are lazy-loaded in __getitem__).
+        self._entries: list[tuple[str, str, Path]] = []
+        self._build_index()
+
+    # ---------------------------------------------------------------------- #
+
+    def _clean(self, text: str) -> str:
+        """Remove image reference tags and THOUGHT N: prefixes."""
+        text = self._IMAGE_REF_RE.sub("", text)
+        text = self._THOUGHT_RE.sub("", text)
+        return " ".join(text.split())  # collapse whitespace
+
+    def _build_index(self) -> None:
+        with open(self.jsonl_path, encoding="utf-8") as fh:
+            for line_no, raw in enumerate(fh):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+
+                question_clean = self._clean(row.get("Question", ""))
+                trace_raw = row.get("Text Reasoning Trace", "")
+
+                # Split trace at each image reference, keeping the ref as a
+                # delimiter so we can associate text segments with images.
+                parts = self._IMAGE_REF_RE.split(trace_raw)
+                # parts = [text_0, img_key_1, text_1, img_key_2, text_2, ...]
+                # Every odd element is a captured image key.
+                accumulated_text = question_clean
+                for i, part in enumerate(parts):
+                    if i % 2 == 0:
+                        # Text segment — accumulate into context
+                        accumulated_text += " " + self._clean(part)
+                    else:
+                        # Image key (e.g. "reasoning_image_1")
+                        img_key = part.strip()
+                        img_path_str = row.get(img_key)
+                        if not img_path_str:
+                            continue
+                        img_path = Path(img_path_str)
+                        prompt = accumulated_text.strip()
+                        sample_id = f"smm-{line_no:06d}-{img_key}"
+                        self._entries.append((sample_id, prompt, img_path))
+
+    # ---------------------------------------------------------------------- #
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __getitem__(self, idx: int) -> T2ISample:
+        from train_u1.data.u1_preprocess import load_and_preprocess_image
+
+        sample_id, prompt, img_path = self._entries[idx]
+        chw, _hw = load_and_preprocess_image(
+            img_path,
+            cap_max_pixels=self.cap_max_pixels,
+            normalize="x0",
+            snap_bucket=self.snap_bucket,
+        )
+        return T2ISample(
+            sample_id=sample_id,
+            prompt=prompt,
+            image=chw,
+            seed=hash(sample_id) & 0xFFFF,
         )

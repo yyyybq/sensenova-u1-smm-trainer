@@ -1,0 +1,40 @@
+run_name: by2593_t2i_smoke
+
+data:
+  data_dir: artifacts/u1_data/by2593_t2i_smoke.parquet
+  cap_max_pixels: 1048576
+  snap_bucket: true
+  use_think_labels: false
+  n_samples: 128
+
+style:
+  trigger: "high quality"
+  prompt_template: official
+
+lora:
+  preset: attn_mlp_no_head
+  dropout: 0.0
+
+unfreeze:
+  - '^fm_modules\.timestep_embedder\.'
+  - '^fm_modules\.noise_scale_embedder\.'
+  - '^fm_modules\.vision_model_mot_gen\.'
+  - '^fm_modules\.fm_head\.'
+
+train:
+  steps: 20
+  lr: 2.0e-5
+  seed: 0
+  shuffle: true
+  grad_accum: 1
+  checkpoint_every: 10
+  loss_type: x0
+  t_dist: uniform
+  cond_dropout_text: 0.0
+  cond_dropout_both: 0.0
+
+runtime:
+  keep_kvs_on_gpu: false
+  gc_skip_last: 6
+  device: cuda
+  cpu_device: cpu

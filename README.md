@@ -404,3 +404,89 @@ At sample time, pass the same upstream LoRA and use 8 steps at cfg=1.0:
 - **This trainer** is licensed under Apache-2.0 (see `LICENSE`).
 
 **Thanks to comfy.org for the GPU power support. The open-source community will not forget.**
+
+---
+
+## SMM Semantic-Reverse DDP Training (7× H200)
+
+This section describes multi-GPU LoRA training on the
+**SMM semantic-reverse ThinkTrace dataset** — a multi-view block-disassembly
+task where each training sample is a `(reasoning_context, target_step_image)`
+pair extracted from a step-by-step ThinkTrace annotation.
+
+### Dataset format (`SMMInterleavedDataset`)
+
+The dataset loader (`train_u1/data/datasets.py`) expects a
+**ThinkTrace-style JSONL** where each row has:
+
+| Field | Description |
+|---|---|
+| `Question` | Task description with `<image_start>[problem_image_1]<image_end>` |
+| `Text Reasoning Trace` | Full reasoning text interleaved with `<image_start>[reasoning_image_N]<image_end>` |
+| `reasoning_image_1` … `reasoning_image_N` | Absolute paths to per-step rendered images |
+
+Each JSONL row is expanded into M individual T2I training pairs — one per
+reasoning image. The prompt for `reasoning_image_N` is the accumulated
+`Question` + all reasoning text preceding that image (with tags stripped).
+
+### New server quick-start
+
+```bash
+# 1. Clone this repo
+git clone https://github.com/yyyybq/sensenova-u1-smm-trainer.git
+cd sensenova-u1-smm-trainer
+
+# 2. Create conda env and install deps
+conda create -n bagel python=3.10 -y
+conda activate bagel
+pip install -r requirements.txt
+
+# 3. Download the base model (requires HF token for gated model)
+export HF_HOME=/path/to/hf_cache
+python -c "from huggingface_hub import snapshot_download; \
+  snapshot_download('sensenova/SenseNova-U1-8B-MoT', cache_dir='$HF_HOME')"
+
+# 4. Install upstream modeling files into the snapshot
+python -m train_u1.scripts.install_modeling_into_snapshot --cache-dir $HF_HOME
+
+# 5. Edit the config to point at your dataset
+#    Set data.jsonl_path in configs/by2593_smm_sem_reverse.yaml
+
+# 6. Launch 7-GPU DDP training
+nohup bash scripts/by2593_u1_train_smm_sem_reverse.sh \
+  </dev/null >logs/run_$(date +%Y%m%d_%H%M%S).log 2>&1 &
+echo "PID=$!"
+
+# 7. Resume from a checkpoint (e.g. step 2500)
+RESUME_FROM=artifacts/<run>/checkpoints/step_002500.safetensors \
+nohup bash scripts/by2593_u1_train_smm_sem_reverse.sh \
+  </dev/null >logs/resume_$(date +%Y%m%d_%H%M%S).log 2>&1 &
+```
+
+### Quick qualitative evaluation
+
+```bash
+# Generate 6 samples vs ground-truth and produce a side-by-side grid
+conda activate bagel
+python scripts/by2593_quick_eval_sem_reverse.py \
+  --checkpoint artifacts/<run>/checkpoints/step_002500.safetensors \
+  --out-dir artifacts/<run>/eval_step002500 \
+  --n-samples 6 --num-steps 30 --cfg-scale 4.0 \
+  --image-h 512 --image-w 512
+# → artifacts/<run>/eval_step002500/eval_grid.png
+```
+
+### Key training config (`configs/by2593_smm_sem_reverse.yaml`)
+
+| Parameter | Value | Notes |
+|---|---|---|
+| `train.steps` | 5000 | Full run; resume mid-way with `RESUME_FROM=` |
+| `train.lr` | 3e-5 | sqrt(7) × 5e-5 (linear scaling for 7 GPUs) |
+| `train.loss_type` | x0 | x0-prediction MSE |
+| `train.checkpoint_every` | 500 | ~42 min per checkpoint on H200×7 |
+| `lora.preset` | attn_mlp_no_head | Wraps attn + MLP gen-tower modules |
+| `data.cap_max_pixels` | 262144 | 512×512 training resolution |
+
+Effective batch size = 7 GPUs × grad_accum 1 = **7 samples / step**.
+The dataset has ~22 600 individual T2I pairs (2092 JSONL rows × ~8–28 steps).
+

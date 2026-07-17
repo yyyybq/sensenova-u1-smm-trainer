@@ -76,6 +76,9 @@ class DataConfig:
     n_samples: int | None = None  # default: use entire dataset
     sample_buckets_file: str | None = None
     use_think_labels: bool = False
+    # Alternative data source: ThinkTrace-style JSONL (e.g. SMM sem-reverse).
+    # When set, SMMInterleavedDataset is used instead of PairedFolderT2IDataset.
+    jsonl_path: str | None = None
 
 
 @dataclass
